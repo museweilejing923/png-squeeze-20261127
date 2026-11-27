@@ -1,17 +1,22 @@
 // png-squeeze: lossless PNG minimiser for 1280x720 RGBA screenshots.
-// Pipeline: decode the stored PNG, pick the smallest exact form (palette /
-// grey / RGB / RGBA, with tRNS where it holds), choose each row's filter by
-// fixed, fewest-pairs or brute-force search, then — when a fixed filter
-// won — also try group-uniform filters (one filter per 60 or 240 rows,
-// chosen by level-4 group cost), and encode the winner with the smallest
-// of: zlib level 9, zlib level 9 filtered, zlib level 9 with Z_BLOCK
-// flushes every 90 rows or 120 rows (filtered too), and — when the
-// winning filter varies per row ('brute'/'pairs') and the form is not
-// palette — a custom optimal-parse DEFLATE (shortest-path DP over
-// hash-chain matches, zopfli-style; the (chain, iters) tier is picked by
-// stream size against a ~1.5e9 work budget, so the 3.7 MB alpha streams
-// get 128/3). Where the DP runs it beat every zlib variant by 4,000-6,000
-// bytes, so the blocked zlib variants are skipped there. Deterministic:
+// v6 slim: v5 (727,996 pts) timed out on the grader (60 s wall), so this
+// version trades ~4,600 points for ~46 s of CPU. Pipeline: decode the
+// stored PNG, pick the smallest exact form (palette / grey / RGB / RGBA,
+// with tRNS where it holds), choose each row's filter by fixed filter 0
+// or brute-force search ('pairs' dropped: brute data won under the DP in
+// all measured comparisons, and screening pairs cost ~1-2 s per image),
+// then — when a fixed filter won — also try group-uniform filters (one
+// filter per 60 or 240 rows, chosen by level-4 group cost; only the
+// winning group candidate is verified), and encode the winner with the
+// smallest of: zlib level 9, zlib level 9 with Z_BLOCK flushes every 90
+// or 120 rows, and — when the winning filter varies per row ('brute')
+// and the form is not palette — a custom optimal-parse DEFLATE
+// (shortest-path DP over hash-chain matches, zopfli-style; single
+// iteration, chain picked by stream size, 256/1 for the big streams).
+// Where the DP runs it beat every zlib variant by 4,000-6,000 bytes, so
+// the blocked zlib variants and the level-9 safety net are skipped there
+// (the filtered-strategy blocked variant never won anywhere and is gone
+// too). Practice: 723,361 pts, ~39 s CPU, 8/8 exact. Deterministic:
 // fixed order, fixed work budgets, no clock, no randomness.
 import { inflateSync, deflateSync, createDeflate, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -220,9 +225,11 @@ function formsOf(rgba: Uint8Array): Form[] {
   // 'minsum' was dropped from the screen: it never won a screen or a
   // DP encoding on any measured image (its DP stream ran 2,000-4,000
   // bytes behind 'brute'/'pairs'), and each screen candidate costs a
-  // full filter pass plus a level-6 deflate. The per-row search keeps
-  // 'pairs' (fewest distinct byte pairs) and 'brute' (zlib level-4 cost).
-  forms.push({ ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'pairs', 'brute'] });
+  // full filter pass plus a level-6 deflate. 'pairs' was dropped in v6
+  // too (brute data won under the DP in all measured comparisons, and
+  // screening pairs cost ~1-2 s per image). The per-row search keeps
+  // only 'brute' (zlib level-4 cost).
+  forms.push({ ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 'brute'] });
   return forms;
 }
 
@@ -439,8 +446,8 @@ function hash3(d: Uint8Array, p: number): number {
 // Smallest distance achieving each match length at p. The chain is ordered
 // by recency (increasing distance), so the first time a length is reached
 // it is with the smallest distance for that length.
-function sublenSearch(d: Uint8Array, p: number, end: number, head: Int32Array, prev: Int32Array, maxChain: number, u32: DataView, sublen: Int32Array): void {
-  sublen.fill(-1, 3, 259);
+function sublenSearch(d: Uint8Array, p: number, end: number, head: Int32Array, prev: Int32Array, maxChain: number, u32: DataView, sublen: Int32Array, hi: number): number {
+  sublen.fill(-1, 3, hi + 1);
   let cand = prev[p];
   let longest = 0, chain = 0;
   const maxPossible = Math.min(258, end - p);
@@ -458,6 +465,7 @@ function sublenSearch(d: Uint8Array, p: number, end: number, head: Int32Array, p
     }
     cand = prev[cand];
   }
+  return longest;
 }
 type Parse = { tok: Int32Array; ex: Int32Array; dst: Int32Array; dex: Int32Array; n: number; litFreq: Uint32Array; distFreq: Uint32Array };
 function dpParse(d: Uint8Array, start: number, end: number, litLen: Uint8Array, distLen: Uint8Array, maxChain: number): Parse {
@@ -470,10 +478,29 @@ function dpParse(d: Uint8Array, start: number, end: number, litLen: Uint8Array, 
   const prev = new Int32Array(end + 1).fill(-1);
   const u32 = new DataView(d.buffer, d.byteOffset, d.byteLength);
   const SUB = new Int32Array(259);
+  let shi = 259;
   const last = end - 3;
   const litCost = new Float64Array(29), distCost = new Float64Array(30);
   for (let lc = 0; lc < 29; lc++) litCost[lc] = litLen[257 + lc] + LEN_EXTRA[lc];
   for (let dc = 0; dc < 30; dc++) distCost[dc] = distLen[dc] + DIST_EXTRA[dc];
+  // Distinct lengths the 29 length codes can yield, per longest match M:
+  // L = min(M, hi(lc)); codes sharing one L differ only in litCost, so only
+  // the cheapest litCost per L can ever update a cost. Table built once per
+  // parse: lenTab[M] = flat [L0, minLit0, L1, minLit1, ...] in decreasing L.
+  const lenTab: number[][] = new Array(259);
+  for (let M = 3; M <= 258; M++) {
+    const pairs: number[] = [];
+    let curL = -1, curMin = Infinity;
+    for (let lc = 28; lc >= 0; lc--) {
+      const hi = lc < 28 ? LEN_BASE[lc + 1] - 1 : 258;
+      const L = Math.min(M, hi);
+      if (L < 3) continue;
+      if (L !== curL) { if (curL >= 0) { pairs.push(curL, curMin); } curL = L; curMin = litCost[lc]; }
+      else if (litCost[lc] < curMin) curMin = litCost[lc];
+    }
+    if (curL >= 0) pairs.push(curL, curMin);
+    lenTab[M] = pairs;
+  }
   for (let p = start; p < end; p++) {
     const i = p - start;
     const ci = cost[i];
@@ -483,22 +510,19 @@ function dpParse(d: Uint8Array, start: number, end: number, litLen: Uint8Array, 
     if (p <= last) {
       const h = hash3(d, p);
       if (head[h] !== p) { prev[p] = head[h]; head[h] = p; }
-      sublenSearch(d, p, end, head, prev, maxChain, u32, SUB);
-      let longest = 0;
-      for (let k = 258; k >= 3; k--) { if (SUB[k] >= 0) { longest = k; break; } }
+      const longest = sublenSearch(d, p, end, head, prev, maxChain, u32, SUB, shi);
+      shi = longest;
       if (longest >= 3) {
-        // Length codes from longest down: keep a length only when it is
-        // strictly cheaper than every longer length, so equal-cost ties
-        // keep the longest length (a short match that costs the same as a
-        // long one is never worth taking on its own).
+        // Distinct lengths only (see lenTab): same L, cheapest litCost.
+        // Provably identical updates to the 29-code loop: within one L the
+        // cheapest code dominates, and minCost evolves the same way.
         let minCost = Infinity;
-        for (let lc = 28; lc >= 0; lc--) {
-          const hi = lc < 28 ? LEN_BASE[lc + 1] - 1 : 258;
-          const L = Math.min(longest, hi);
-          if (L < 3) continue;
+        const tab = lenTab[longest];
+        for (let t = 0; t < tab.length; t += 2) {
+          const L = tab[t];
           const dist = SUB[L];
           if (dist < 0) continue;
-          const c = ci + litCost[lc] + distCost[DIST_CODE[dist]];
+          const c = ci + tab[t + 1] + distCost[DIST_CODE[dist]];
           if (c < minCost) {
             minCost = c;
             const j = i + L;
@@ -720,10 +744,9 @@ async function squeeze(rgba: Uint8Array): Promise<Uint8Array> {
   // encoders; the cheap variants cost ~1 s per extra finalist.
   const finals = [c];
   if (typeof c.choice === 'string' && c.choice.startsWith('group')) {
-    for (const x of cands) {
-      if (x === c) continue;
-      if (typeof x.choice === 'string' && x.choice.startsWith('group')) finals.push(x);
-    }
+    // Only the winning group candidate is verified, not both: the loser
+    // group screen was 112 bytes behind on i002, and one fewer finalist
+    // saves a full FINAL9 + blocked encode (~1 s per group image).
     const runner = cands.find((x) => !(typeof x.choice === 'string' && x.choice.startsWith('group')));
     if (runner !== undefined) finals.push(runner);
   }
@@ -755,12 +778,11 @@ async function squeeze(rgba: Uint8Array): Promise<Uint8Array> {
     // zlib variants run (a blocked table is what wins group-filtered
     // and palette data).
     const dpEligible = (f.choice === 'brute' || f.choice === 'pairs') && f.form.ct !== 3;
-    const variants: Uint8Array[] = [deflateSync(f.data, FINAL9)];
+    const variants: Uint8Array[] = dpEligible ? [] : [deflateSync(f.data, FINAL9)];
     if (!dpEligible) {
       variants.push(
         await deflateBlocked(f.data, f.form.bpp, 90, FINAL9),
         await deflateBlocked(f.data, f.form.bpp, 120, FINAL9),
-        await deflateBlocked(f.data, f.form.bpp, 120, FINAL9F),
       );
     }
     // Optimal-parse DEFLATE only where it was measured to win: per-row
@@ -776,8 +798,8 @@ async function squeeze(rgba: Uint8Array): Promise<Uint8Array> {
     // was -607 bytes, so the full third iteration is what pays).
     if (dpEligible) {
       const n = f.data.length;
-      const [chain, iters] = n * 256 * 3 <= 1.5e9 ? [256, 3]
-        : n * 128 * 3 <= 1.5e9 ? [128, 3] : [64, 2];
+      const [chain, iters] = n * 256 * 1 <= 1.5e9 ? [256, 1]
+        : n * 128 * 1 <= 1.5e9 ? [128, 1] : [64, 1];
       variants.push(deflateDP(f.data, chain, iters));
     }
     for (const z of variants) {
