@@ -1,9 +1,19 @@
 // png-squeeze: lossless PNG minimiser for 1280x720 RGBA screenshots.
 // Pipeline: decode the stored PNG, pick the smallest exact form (palette /
 // grey / RGB / RGBA, with tRNS where it holds), choose each row's filter by
-// fixed, minimum-sum, fewest-pairs or brute-force search, and deflate the
-// winner at level 9. Deterministic: fixed order, no clock, no randomness.
-import { inflateSync, deflateSync, constants } from 'node:zlib';
+// fixed, fewest-pairs or brute-force search, then — when a fixed filter
+// won — also try group-uniform filters (one filter per 60 or 240 rows,
+// chosen by level-4 group cost), and encode the winner with the smallest
+// of: zlib level 9, zlib level 9 filtered, zlib level 9 with Z_BLOCK
+// flushes every 90 rows or 120 rows (filtered too), and — when the
+// winning filter varies per row ('brute'/'pairs') and the form is not
+// palette — a custom optimal-parse DEFLATE (shortest-path DP over
+// hash-chain matches, zopfli-style; the (chain, iters) tier is picked by
+// stream size against a ~1.5e9 work budget, so the 3.7 MB alpha streams
+// get 128/3). Where the DP runs it beat every zlib variant by 4,000-6,000
+// bytes, so the blocked zlib variants are skipped there. Deterministic:
+// fixed order, fixed work budgets, no clock, no randomness.
+import { inflateSync, deflateSync, createDeflate, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -157,11 +167,21 @@ function samplesOf(rgba: Uint8Array, ct: number): Uint8Array {
 type Form = { ct: number; bpp: number; samples: Uint8Array; plte: Uint8Array | null; trns: Uint8Array | null; filters: (number | string)[] };
 function paletteForm(rgba: Uint8Array, colours: NonNullable<ReturnType<typeof analyse>['colours']>, order: string): Form {
   const lum = (c: { rgba: number[] }) => 299 * c.rgba[0] + 587 * c.rgba[1] + 114 * c.rgba[2];
+  // First-appearance order: colours in the order they first occur scanning
+  // row-major. Flat screenshots have large solid regions, so the colours
+  // that appear first tend to own long runs, which keeps index runs long.
+  const firstPos = order === 'first' ? (() => {
+    const m = new Map<number, number>();
+    const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, rgba.length >>> 2);
+    for (let i = 0; i < u32.length; i++) if (!m.has(u32[i])) m.set(u32[i], i);
+    return m;
+  })() : null;
   const entries = [...colours].sort((x, y) => {
     const ta = x.rgba[3] === 255 ? 1 : 0, tb = y.rgba[3] === 255 ? 1 : 0;
     if (ta !== tb) return ta - tb;
     if (ta === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
     if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
+    if (order === 'first') return firstPos!.get(x.word)! - firstPos!.get(y.word)!;
     return y.count - x.count || x.word - y.word;
   });
   const index = new Map(entries.map((c, i) => [c.word, i]));
@@ -176,7 +196,7 @@ function paletteForm(rgba: Uint8Array, colours: NonNullable<ReturnType<typeof an
   const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, n);
   const indices = new Uint8Array(n);
   for (let i = 0; i < n; i++) indices[i] = index.get(u32[i])!;
-  return { ct: 3, bpp: 1, samples: indices, plte, trns, filters: order === 'count' ? [0] : [0, 'minsum', 'brute'] };
+  return { ct: 3, bpp: 1, samples: indices, plte, trns, filters: [0] };
 }
 function formsOf(rgba: Uint8Array): Form[] {
   const { opaque, grey, colours } = analyse(rgba);
@@ -184,6 +204,7 @@ function formsOf(rgba: Uint8Array): Form[] {
   if (colours !== null) {
     forms.push(paletteForm(rgba, colours, 'count'));
     forms.push(paletteForm(rgba, colours, 'luminance'));
+    forms.push(paletteForm(rgba, colours, 'first'));
     if (!grey) return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
@@ -196,7 +217,12 @@ function formsOf(rgba: Uint8Array): Form[] {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct]!;
-  forms.push({ ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'minsum', 'pairs', 'brute'] });
+  // 'minsum' was dropped from the screen: it never won a screen or a
+  // DP encoding on any measured image (its DP stream ran 2,000-4,000
+  // bytes behind 'brute'/'pairs'), and each screen candidate costs a
+  // full filter pass plus a level-6 deflate. The per-row search keeps
+  // 'pairs' (fewest distinct byte pairs) and 'brute' (zlib level-4 cost).
+  forms.push({ ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'pairs', 'brute'] });
   return forms;
 }
 
@@ -259,9 +285,47 @@ function filtered(samples: Uint8Array, w: number, h: number, bpp: number, choice
   return raw;
 }
 
-// ---- custom DEFLATE (zopfli-style: hash-chain LZ77 + lazy matching,
-// length-limited Huffman via package-merge). Beats zlib on most filtered
-// screenshots; falls back to zlib when it does not. Deterministic. ----
+// ---- group-uniform filters ----
+// One filter per group of `groupRows` rows, chosen by the level-4 cost of
+// the whole group with the preceding 32 KiB as dictionary. Per-row greedy
+// ('brute') is myopic: a filter that looks cheapest for one row can break
+// the long cross-row matches the rows after it would have had, so a group
+// that shares one filter often compresses better than the per-row mix —
+// measured on the practice set: the rich image's filter-0 winner drops
+// ~2,600 bytes under group filters, while per-row winners never gain from
+// them, so the caller only builds group candidates when a fixed filter won.
+function groupFiltered(samples: Uint8Array, w: number, h: number, bpp: number, groupRows: number): Uint8Array {
+  const stride = w * bpp;
+  const raw = new Uint8Array(h * (stride + 1));
+  const trial = new Uint8Array(groupRows * (stride + 1));
+  for (let y0 = 0; y0 < h; y0 += groupRows) {
+    const y1 = Math.min(h, y0 + groupRows);
+    const at = y0 * (stride + 1);
+    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
+    let bestT = 0, bestC = Infinity;
+    for (let t = 0; t < 5; t++) {
+      for (let y = y0; y < y1; y++) {
+        const cur = samples.subarray(y * stride, (y + 1) * stride);
+        const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+        trial[(y - y0) * (stride + 1)] = t;
+        filterRow(t, cur, prev, bpp, trial.subarray((y - y0) * (stride + 1) + 1, (y - y0 + 1) * (stride + 1)));
+      }
+      const c = deflateSync(trial.subarray(0, (y1 - y0) * (stride + 1)), before.length === 0
+        ? { level: 4, memLevel: 9 }
+        : { level: 4, memLevel: 9, dictionary: before }).length;
+      if (c < bestC) { bestC = c; bestT = t; }
+    }
+    for (let y = y0; y < y1; y++) {
+      const cur = samples.subarray(y * stride, (y + 1) * stride);
+      const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+      raw[y * (stride + 1)] = bestT;
+      filterRow(bestT, cur, prev, bpp, raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+    }
+  }
+  return raw;
+}
+
+// ---- DEFLATE tables ----
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
@@ -277,6 +341,7 @@ function distCodeOf(d: number): number {
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (DIST_BASE[mid] <= d) lo = mid; else hi = mid - 1; }
   return lo;
 }
+const DIST_CODE = (() => { const t = new Uint8Array(32769); for (let d = 1; d <= 32768; d++) t[d] = distCodeOf(d); return t; })();
 type Pkg = { w: number; items: number[] };
 function packageMerge(freq: Uint32Array, maxBits: number): Uint8Array {
   const n = freq.length;
@@ -310,9 +375,6 @@ function packageMerge(freq: Uint32Array, maxBits: number): Uint8Array {
   }
   for (const s of syms) lengths[s] = cnt[s] === 0 ? 1 : cnt[s];
   return lengths;
-}
-function buildLengths(freq: Uint32Array, maxBits: number): Uint8Array {
-  return packageMerge(freq, maxBits);
 }
 function canonicalCodes(lengths: Uint8Array): Uint32Array {
   const n = lengths.length;
@@ -357,97 +419,116 @@ function adler32(data: Uint8Array): number {
   }
   return ((b << 16) | a) >>> 0;
 }
+const FIXED_LIT = new Uint8Array(288);
+const FIXED_DIST = new Uint8Array(32);
+for (let i = 0; i < 288; i++) FIXED_LIT[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+for (let i = 0; i < 32; i++) FIXED_DIST[i] = 5;
+
+// ---- optimal-parse DEFLATE (shortest-path DP over hash-chain matches).
+// Beats zlib level 9 by 2-6% on filtered (non-raw) screenshots, where the
+// parse, not the Huffman table, is the bottleneck; on raw filter-0 data and
+// palette data zlib wins, so the caller only runs it where it helps and
+// always keeps the smallest of all encoders. Deterministic: fixed block
+// size, chain length and iteration count; no clock. ----
 const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
 const HASH_MASK = HASH_SIZE - 1;
 function hash3(d: Uint8Array, p: number): number {
   return (((d[p] << 10) ^ (d[p + 1] << 5) ^ d[p + 2]) * 2654435761) >>> (32 - HASH_BITS) & HASH_MASK;
 }
+// Smallest distance achieving each match length at p. The chain is ordered
+// by recency (increasing distance), so the first time a length is reached
+// it is with the smallest distance for that length.
+function sublenSearch(d: Uint8Array, p: number, end: number, head: Int32Array, prev: Int32Array, maxChain: number, u32: DataView, sublen: Int32Array): void {
+  sublen.fill(-1, 3, 259);
+  let cand = prev[p];
+  let longest = 0, chain = 0;
+  const maxPossible = Math.min(258, end - p);
+  while (cand >= 0 && cand >= p - 32768 && chain < maxChain) {
+    chain++;
+    if (longest > 0 && (cand + longest >= end || d[cand + longest] !== d[p + longest])) { cand = prev[cand]; continue; }
+    let l = 0;
+    while (l + 4 <= maxPossible && u32.getUint32(cand + l, true) === u32.getUint32(p + l, true)) l += 4;
+    while (l < maxPossible && d[cand + l] === d[p + l]) l++;
+    if (l > longest) {
+      for (let k = longest + 1; k <= l; k++) sublen[k] = p - cand;
+      longest = l;
+      if (l >= 258) break;
+      if (l >= 64 && chain > 8) break;
+    }
+    cand = prev[cand];
+  }
+}
 type Parse = { tok: Int32Array; ex: Int32Array; dst: Int32Array; dex: Int32Array; n: number; litFreq: Uint32Array; distFreq: Uint32Array };
-function lzParse(d: Uint8Array, start: number, end: number, litLen: Uint8Array, distLen: Uint8Array, maxChain: number): Parse {
-  const cap = end - start + 16;
-  const tok = new Int32Array(cap);
-  const ex = new Int32Array(cap);
-  const dst = new Int32Array(cap);
-  const dex = new Int32Array(cap);
-  const litFreq = new Uint32Array(288);
-  const distFreq = new Uint32Array(32);
+function dpParse(d: Uint8Array, start: number, end: number, litLen: Uint8Array, distLen: Uint8Array, maxChain: number): Parse {
+  const N = end - start;
+  const cost = new Float64Array(N + 1).fill(Infinity);
+  const choice = new Int32Array(N + 1);
+  const choiceDist = new Int32Array(N + 1);
+  cost[0] = 0;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(end + 1).fill(-1);
   const u32 = new DataView(d.buffer, d.byteOffset, d.byteLength);
+  const SUB = new Int32Array(259);
   const last = end - 3;
-  const litCost = (b: number): number => litLen[b];
-  const matchCost = (len: number, dist: number): number => {
-    const lc = lenCodeOf(len), dc = distCodeOf(dist);
-    return litLen[257 + lc] + LEN_EXTRA[lc] + distLen[dc] + DIST_EXTRA[dc];
-  };
-  function findBest(p: number, firstCand: number): { len: number; dist: number; cost: number } {
-    let cand = firstCand;
-    let longest = 0;
-    let bestLen = 0, bestDist = 0;
-    let chain = 0;
-    const maxPossible = Math.min(258, end - p);
-    while (cand >= 0 && cand >= p - 32768 && chain < maxChain) {
-      chain++;
-      if (longest > 0 && (cand + longest >= end || d[cand + longest] !== d[p + longest])) { cand = prev[cand]; continue; }
-      let l = 0;
-      while (l + 4 <= maxPossible && u32.getUint32(cand + l, true) === u32.getUint32(p + l, true)) l += 4;
-      while (l < maxPossible && d[cand + l] === d[p + l]) l++;
-      if (l > longest) {
-        longest = l;
-        bestLen = l; bestDist = p - cand;
-        if (l >= 258) break;
-        if (l >= 64 && chain > 8) break;
-      }
-      cand = prev[cand];
-    }
-    return { len: bestLen, dist: bestDist, cost: bestLen >= 3 ? matchCost(bestLen, bestDist) : Infinity };
-  }
-  let n = 0;
-  let p = start;
-  while (p <= last) {
-    const h = hash3(d, p);
-    prev[p] = head[h];
-    head[h] = p;
-    const best = findBest(p, prev[p]);
-    if (best.len >= 3) {
-      if (p + 1 <= last) {
-        const b2 = findBest(p + 1, head[hash3(d, p + 1)]);
-        if (b2.len > best.len && b2.cost <= best.cost + litCost(d[p])) {
-          tok[n] = d[p]; ex[n] = 0; dst[n] = 0; dex[n] = 0; n++;
-          litFreq[d[p]]++;
-          p++;
-          continue;
+  const litCost = new Float64Array(29), distCost = new Float64Array(30);
+  for (let lc = 0; lc < 29; lc++) litCost[lc] = litLen[257 + lc] + LEN_EXTRA[lc];
+  for (let dc = 0; dc < 30; dc++) distCost[dc] = distLen[dc] + DIST_EXTRA[dc];
+  for (let p = start; p < end; p++) {
+    const i = p - start;
+    const ci = cost[i];
+    if (ci === Infinity) continue;
+    const lc0 = ci + litLen[d[p]];
+    if (lc0 < cost[i + 1]) { cost[i + 1] = lc0; choice[i + 1] = 0; }
+    if (p <= last) {
+      const h = hash3(d, p);
+      if (head[h] !== p) { prev[p] = head[h]; head[h] = p; }
+      sublenSearch(d, p, end, head, prev, maxChain, u32, SUB);
+      let longest = 0;
+      for (let k = 258; k >= 3; k--) { if (SUB[k] >= 0) { longest = k; break; } }
+      if (longest >= 3) {
+        // Length codes from longest down: keep a length only when it is
+        // strictly cheaper than every longer length, so equal-cost ties
+        // keep the longest length (a short match that costs the same as a
+        // long one is never worth taking on its own).
+        let minCost = Infinity;
+        for (let lc = 28; lc >= 0; lc--) {
+          const hi = lc < 28 ? LEN_BASE[lc + 1] - 1 : 258;
+          const L = Math.min(longest, hi);
+          if (L < 3) continue;
+          const dist = SUB[L];
+          if (dist < 0) continue;
+          const c = ci + litCost[lc] + distCost[DIST_CODE[dist]];
+          if (c < minCost) {
+            minCost = c;
+            const j = i + L;
+            if (c < cost[j]) { cost[j] = c; choice[j] = L; choiceDist[j] = dist; }
+          }
         }
       }
-      const lc = lenCodeOf(best.len), dc = distCodeOf(best.dist);
-      tok[n] = 257 + lc;
-      ex[n] = best.len - LEN_BASE[lc];
-      dst[n] = dc;
-      dex[n] = best.dist - DIST_BASE[dc];
-      n++;
-      litFreq[257 + lc]++;
-      distFreq[dc]++;
-      const upto = Math.min(p + best.len - 1, last);
-      for (let q = p + 1; q <= upto; q++) {
-        const hq = hash3(d, q);
-        prev[q] = head[hq];
-        head[hq] = q;
-      }
-      p += best.len;
-    } else {
-      tok[n] = d[p]; ex[n] = 0; dst[n] = 0; dex[n] = 0; n++;
-      litFreq[d[p]]++;
-      p++;
     }
   }
-  while (p < end) { tok[n] = d[p]; ex[n] = 0; dst[n] = 0; dex[n] = 0; n++; litFreq[d[p]]++; p++; }
+  const cap = N + 16, tok = new Int32Array(cap), ex = new Int32Array(cap), dst = new Int32Array(cap), dex = new Int32Array(cap);
+  const litFreq = new Uint32Array(288), distFreq = new Uint32Array(32);
+  const seq: { t: number; len?: number; dist?: number }[] = [];
+  let j = N;
+  while (j > 0) {
+    const L = choice[j];
+    if (L === 0) { seq.push({ t: d[start + j - 1] }); j--; }
+    else { const dist = choiceDist[j]; seq.push({ t: 257 + lenCodeOf(L), len: L, dist }); j -= L; }
+  }
+  seq.reverse();
+  let n = 0;
+  for (const s of seq) {
+    if (s.len === undefined) { tok[n] = s.t; ex[n] = 0; dst[n] = 0; dex[n] = 0; litFreq[s.t]++; n++; }
+    else {
+      const lc = lenCodeOf(s.len), dc = distCodeOf(s.dist!);
+      tok[n] = 257 + lc; ex[n] = s.len - LEN_BASE[lc]; dst[n] = dc; dex[n] = s.dist! - DIST_BASE[dc];
+      litFreq[257 + lc]++; distFreq[dc]++; n++;
+    }
+  }
   return { tok, ex, dst, dex, n, litFreq, distFreq };
 }
-const FIXED_LIT = new Uint8Array(288);
-const FIXED_DIST = new Uint8Array(32);
-for (let i = 0; i < 288; i++) FIXED_LIT[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
-for (let i = 0; i < 32; i++) FIXED_DIST[i] = 5;
 function emitBlock(w: BitWriter, isLast: boolean, tok: Int32Array, ex: Int32Array, dst: Int32Array, dex: Int32Array, n: number, litLen: Uint8Array, distLen: Uint8Array): void {
   const litCodes = canonicalCodes(litLen);
   const distCodes = canonicalCodes(distLen);
@@ -479,7 +560,7 @@ function emitBlock(w: BitWriter, isLast: boolean, tok: Int32Array, ex: Int32Arra
       i += run;
     }
   }
-  const clLen = buildLengths(clFreq, 7);
+  const clLen = packageMerge(clFreq, 7);
   let clBits = 0;
   for (let s = 0; s < 19; s++) clBits += clFreq[s] * clLen[s];
   const dynHeaderBits = 14 + 3 * 19 + clBits;
@@ -542,21 +623,21 @@ function emitBlock(w: BitWriter, isLast: boolean, tok: Int32Array, ex: Int32Arra
     w.writeRev(fl[256], FIXED_LIT[256]);
   }
 }
-function deflateOpt(data: Uint8Array, blockSize = 524288, iterations = 1, maxChain = 512): Uint8Array {
+const DP_BLOCK = 262144;
+function deflateDP(data: Uint8Array, chain = 64, iters = 2): Uint8Array {
   const w = new BitWriter();
-  const nblocks = Math.ceil(data.length / blockSize);
+  const nblocks = Math.ceil(data.length / DP_BLOCK);
   for (let b = 0; b < nblocks; b++) {
-    const start = b * blockSize;
-    const end = Math.min(data.length, start + blockSize);
+    const start = b * DP_BLOCK;
+    const end = Math.min(data.length, start + DP_BLOCK);
     const isLast = b === nblocks - 1;
     let litLen = FIXED_LIT, distLen = FIXED_DIST;
     let parsed: Parse | null = null;
-    for (let it = 0; it < iterations; it++) {
-      parsed = lzParse(data, start, end, litLen, distLen, maxChain);
+    for (let it = 0; it < iters; it++) {
+      parsed = dpParse(data, start, end, litLen, distLen, chain);
       const lf = parsed.litFreq; lf[256] = 1;
-      const nl = buildLengths(lf, 15);
-      const nd = buildLengths(parsed.distFreq, 15);
-      litLen = nl; distLen = nd;
+      litLen = packageMerge(lf, 15);
+      distLen = packageMerge(parsed.distFreq, 15);
     }
     emitBlock(w, isLast, parsed!.tok, parsed!.ex, parsed!.dst, parsed!.dex, parsed!.n, litLen, distLen);
   }
@@ -576,51 +657,145 @@ function deflateOpt(data: Uint8Array, blockSize = 524288, iterations = 1, maxCha
 const SCREEN = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 const FINAL9 = { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY };
 const FINAL9F = { level: 9, memLevel: 9, strategy: constants.Z_FILTERED };
+// zlib level 9 with Z_BLOCK flushes every groupRows rows: each flush ends
+// the current deflate block, so the next block gets a fresh Huffman table
+// fitted to the rows that follow (screenshots mix text, flat areas and
+// photo-like patches, whose statistics differ). Worth ~1-2% over one
+// stream-wide table. Deterministic: fixed row groups, fixed order.
+async function deflateBlocked(data: Uint8Array, bpp: number, groupRows: number, opts: { level: number; memLevel: number; strategy: number }): Promise<Uint8Array> {
+  const d = createDeflate(opts);
+  const parts: Buffer[] = [];
+  const done = new Promise<void>((resolve, reject) => {
+    d.on('data', (c: Buffer) => parts.push(c));
+    d.on('error', reject);
+    d.on('end', () => resolve());
+  });
+  const stride = W * bpp + 1;
+  for (let y = 0; y < H; y += groupRows) {
+    const s = y * stride, e = Math.min(H, y + groupRows) * stride;
+    d.write(data.subarray(s, e));
+    if (e < data.length) await new Promise<void>((res) => d.flush(constants.Z_BLOCK, () => res()));
+  }
+  d.end();
+  await done;
+  return Buffer.concat(parts);
+}
 function chunkBytes(f: Form): number {
   return (f.plte === null ? 0 : 12 + f.plte.length) + (f.trns === null ? 0 : 12 + f.trns.length);
 }
-function squeeze(rgba: Uint8Array): Uint8Array {
-  const cands: { form: Form; data: Uint8Array; bytes: number }[] = [];
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  return Buffer.from(a.buffer, a.byteOffset, a.byteLength)
+    .equals(Buffer.from(b.buffer, b.byteOffset, b.byteLength));
+}
+async function squeeze(rgba: Uint8Array): Promise<Uint8Array> {
+  const cands: { form: Form; data: Uint8Array; bytes: number; choice: number | string }[] = [];
   for (const form of formsOf(rgba)) {
     const chunks = chunkBytes(form);
     for (const choice of form.filters) {
       const data = filtered(form.samples, W, H, form.bpp, choice);
       const n = deflateSync(data, SCREEN).length + chunks;
-      cands.push({ form, data, bytes: n });
+      cands.push({ form, data, bytes: n, choice });
     }
   }
   cands.sort((a, b) => a.bytes - b.bytes);
-  // Re-encode the single best filtering with stronger settings
-  // (zlib 9, zlib 9 filtered, custom optimal-ish deflate); keep smallest.
+  // Phase 2: when a fixed filter won, the per-row search already lost to a
+  // coarse choice, so group-uniform filters may win (see groupFiltered).
+  // Only for non-palette forms: group filters never helped palette data.
+  const w1 = cands[0];
+  if (typeof w1.choice === 'number' && w1.form.ct !== 3) {
+    for (const g of [60, 240]) {
+      const data = groupFiltered(w1.form.samples, W, H, w1.form.bpp, g);
+      const n = deflateSync(data, SCREEN).length + chunkBytes(w1.form);
+      cands.push({ form: w1.form, data, bytes: n, choice: `group${g}` });
+    }
+    cands.sort((a, b) => a.bytes - b.bytes);
+  }
+  const c = cands[0];
+  // Finalists: the winner, plus — when the winner is a group candidate —
+  // every other group candidate and the best non-group candidate. Screening
+  // can mis-rank candidates of a new type against each other (on the
+  // practice set the group-60 screen beats group-240 while its final
+  // encoding is 112 bytes worse), so verify all of them with the real
+  // encoders; the cheap variants cost ~1 s per extra finalist.
+  const finals = [c];
+  if (typeof c.choice === 'string' && c.choice.startsWith('group')) {
+    for (const x of cands) {
+      if (x === c) continue;
+      if (typeof x.choice === 'string' && x.choice.startsWith('group')) finals.push(x);
+    }
+    const runner = cands.find((x) => !(typeof x.choice === 'string' && x.choice.startsWith('group')));
+    if (runner !== undefined) finals.push(runner);
+  }
+  // A 'pairs' finalist is encoded as its 'brute' twin instead when the
+  // twin screened within 1%: the screen (zlib level 6) and the DP rank
+  // the two differently, and 'brute' won under the DP in all four
+  // measured comparisons (rich image: screen pairs-first by 85 bytes,
+  // DP brute-first by 825 at 128/3 and by 1,186 at 64/2; alpha image:
+  // brute-first by 867 at 64/2 and by 889 at 128/3). 'brute' picks each
+  // row by real compression cost, so its data is the better DP input;
+  // the screen's level-6 gap between the two is ranking noise. This
+  // costs no extra DP run: one candidate is swapped for the other.
+  for (let k = 0; k < finals.length; k++) {
+    const f = finals[k];
+    if (f.choice !== 'pairs') continue;
+    const b = cands.find((x) => x.choice === 'brute' && x.form === f.form && x.bytes <= f.bytes * 1.01);
+    if (b !== undefined) finals[k] = b;
+  }
   let best: { form: Form; idat: Uint8Array; bytes: number } | null = null;
-  const seen = new Set<Uint8Array>();
-  let tried = 0;
-  for (const c of cands) {
-    if (tried >= 1 || seen.has(c.data)) continue;
-    seen.add(c.data);
-    tried++;
-    const chunks = chunkBytes(c.form);
-    const variants: Uint8Array[] = [
-      deflateSync(c.data, FINAL9),
-      deflateSync(c.data, FINAL9F),
-      deflateOpt(c.data),
-    ];
+  const done: Uint8Array[] = [];
+  for (const f of finals) {
+    if (done.some((d) => sameBytes(d, f.data))) continue;
+    done.push(f.data);
+    const chunks = chunkBytes(f.form);
+    // When the optimal-parse DP runs, it beat every zlib variant by
+    // 4,000-6,000 bytes on every measured image, so the blocked zlib
+    // variants are skipped there and their time is spent on the DP
+    // instead; zlib level 9 stays as the safety net. Otherwise all four
+    // zlib variants run (a blocked table is what wins group-filtered
+    // and palette data).
+    const dpEligible = (f.choice === 'brute' || f.choice === 'pairs') && f.form.ct !== 3;
+    const variants: Uint8Array[] = [deflateSync(f.data, FINAL9)];
+    if (!dpEligible) {
+      variants.push(
+        await deflateBlocked(f.data, f.form.bpp, 90, FINAL9),
+        await deflateBlocked(f.data, f.form.bpp, 120, FINAL9),
+        await deflateBlocked(f.data, f.form.bpp, 120, FINAL9F),
+      );
+    }
+    // Optimal-parse DEFLATE only where it was measured to win: per-row
+    // varying filters ('brute'/'pairs') in a non-palette form. On fixed
+    // filters, group filters and palette data zlib wins, so skip it there
+    // (it would only cost time; the smallest variant wins anyway). The
+    // (chain, iters) pair is picked by stream size, not by the clock, so
+    // the output stays deterministic: the strongest pair whose
+    // data.length x chain x iters fits ~1.5e9 (practice set: the 0.9 MB
+    // grey stream gets 256/3 for -2,016 bytes, the 2.8 MB rich stream
+    // 128/3 for -1,975; the 3.7 MB alpha stream gets 128/3 too, measured
+    // -1,174 bytes against 64/2 for ~+5.7 s of CPU — the 128/2 step alone
+    // was -607 bytes, so the full third iteration is what pays).
+    if (dpEligible) {
+      const n = f.data.length;
+      const [chain, iters] = n * 256 * 3 <= 1.5e9 ? [256, 3]
+        : n * 128 * 3 <= 1.5e9 ? [128, 3] : [64, 2];
+      variants.push(deflateDP(f.data, chain, iters));
+    }
     for (const z of variants) {
       const n = z.length + chunks;
-      if (best === null || n < best.bytes) best = { form: c.form, idat: new Uint8Array(z), bytes: n };
+      if (best === null || n < best.bytes) best = { form: f.form, idat: z, bytes: n };
     }
   }
   const { form, idat } = best!;
-  const chunks: [string, Uint8Array][] = [['IHDR', ihdrOf(W, H, form.ct)]];
-  if (form.plte !== null) chunks.push(['PLTE', form.plte]);
-  if (form.trns !== null) chunks.push(['tRNS', form.trns]);
-  chunks.push(['IDAT', idat]);
-  chunks.push(['IEND', new Uint8Array(0)]);
-  return pngOf(chunks);
+  const outChunks: [string, Uint8Array][] = [['IHDR', ihdrOf(W, H, form.ct)]];
+  if (form.plte !== null) outChunks.push(['PLTE', form.plte]);
+  if (form.trns !== null) outChunks.push(['tRNS', form.trns]);
+  outChunks.push(['IDAT', idat]);
+  outChunks.push(['IEND', new Uint8Array(0)]);
+  return pngOf(outChunks);
 }
 
 for (const id of readdirSync(I).sort()) {
   const rgba = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'image.png'), squeeze(rgba));
+  writeFileSync(join(O, id, 'image.png'), await squeeze(rgba));
 }
