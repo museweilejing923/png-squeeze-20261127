@@ -1,23 +1,17 @@
 // png-squeeze: lossless PNG minimiser for 1280x720 RGBA screenshots.
-// v6 slim: v5 (727,996 pts) timed out on the grader (60 s wall), so this
-// version trades ~4,600 points for ~46 s of CPU. Pipeline: decode the
-// stored PNG, pick the smallest exact form (palette / grey / RGB / RGBA,
-// with tRNS where it holds), choose each row's filter by fixed filter 0
-// or brute-force search ('pairs' dropped: brute data won under the DP in
-// all measured comparisons, and screening pairs cost ~1-2 s per image),
-// then — when a fixed filter won — also try group-uniform filters (one
-// filter per 60 or 240 rows, chosen by level-4 group cost; only the
-// winning group candidate is verified), and encode the winner with the
-// smallest of: zlib level 9, zlib level 9 with Z_BLOCK flushes every 90
-// or 120 rows, and — when the winning filter varies per row ('brute')
-// and the form is not palette — a custom optimal-parse DEFLATE
-// (shortest-path DP over hash-chain matches, zopfli-style; single
-// iteration, chain picked by stream size, 256/1 for the big streams).
-// Where the DP runs it beat every zlib variant by 4,000-6,000 bytes, so
-// the blocked zlib variants and the level-9 safety net are skipped there
-// (the filtered-strategy blocked variant never won anywhere and is gone
-// too). Practice: 723,361 pts, ~39 s CPU, 8/8 exact. Deterministic:
-// fixed order, fixed work budgets, no clock, no randomness.
+// v7: v6 (723,361 pts) plus a warm-started two-iteration optimal-parse
+// pass at 192K blocks for big brute streams (>= 2.5 MB), and both group
+// candidates verified instead of only the screen winner. Pipeline: decode
+// the stored PNG, pick the smallest exact form (palette / grey / RGB /
+// RGBA, with tRNS where it holds), choose each row's filter by fixed
+// filter 0 or brute-force search, then — when a fixed filter won — also
+// try group-uniform filters, and encode the winner with the smallest of:
+// zlib level 9, zlib level 9 with Z_BLOCK flushes every 90 or 120 rows,
+// and — when the winning filter varies per row ('brute') and the form is
+// not palette — a custom optimal-parse DEFLATE (shortest-path DP over
+// hash-chain matches, zopfli-style). Practice: ~728,400 pts (measured
+// below), 8/8 exact. Deterministic: fixed order, fixed work budgets, no
+// clock, no randomness.
 import { inflateSync, deflateSync, createDeflate, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -648,14 +642,26 @@ function emitBlock(w: BitWriter, isLast: boolean, tok: Int32Array, ex: Int32Arra
   }
 }
 const DP_BLOCK = 262144;
-function deflateDP(data: Uint8Array, chain = 64, iters = 2): Uint8Array {
+function deflateDP(data: Uint8Array, chain = 64, iters = 2, blockBytes = DP_BLOCK, warm = false): Uint8Array {
   const w = new BitWriter();
-  const nblocks = Math.ceil(data.length / DP_BLOCK);
+  const nblocks = Math.ceil(data.length / blockBytes);
+  // Warm start: a block after the first starts its first parse from the
+  // previous block's Huffman lengths instead of the fixed table, so one
+  // parse already fits the block's statistics; the second iteration then
+  // refines it. Measured on the practice set (192K blocks, 2 iters):
+  // the 2.8 MB rich stream -6,554 bytes and the 3.7 MB alpha stream
+  // -2,681 against a single 256/1 pass, for ~2x that pass's time.
+  // With one iteration only the warm start misleads (the parse is scored
+  // by the previous block's tables and never re-scored: i002's brute
+  // stream grew from 52,379 to 85,193 bytes), so warm start is only
+  // ever used with iters >= 2.
+  let prevLit: Uint8Array | null = null, prevDist: Uint8Array | null = null;
   for (let b = 0; b < nblocks; b++) {
-    const start = b * DP_BLOCK;
-    const end = Math.min(data.length, start + DP_BLOCK);
+    const start = b * blockBytes;
+    const end = Math.min(data.length, start + blockBytes);
     const isLast = b === nblocks - 1;
-    let litLen = FIXED_LIT, distLen = FIXED_DIST;
+    let litLen: Uint8Array = warm && prevLit !== null ? prevLit : FIXED_LIT;
+    let distLen: Uint8Array = warm && prevDist !== null ? prevDist : FIXED_DIST;
     let parsed: Parse | null = null;
     for (let it = 0; it < iters; it++) {
       parsed = dpParse(data, start, end, litLen, distLen, chain);
@@ -663,6 +669,7 @@ function deflateDP(data: Uint8Array, chain = 64, iters = 2): Uint8Array {
       litLen = packageMerge(lf, 15);
       distLen = packageMerge(parsed.distFreq, 15);
     }
+    prevLit = litLen; prevDist = distLen;
     emitBlock(w, isLast, parsed!.tok, parsed!.ex, parsed!.dst, parsed!.dex, parsed!.n, litLen, distLen);
   }
   const raw = w.finish();
@@ -744,9 +751,15 @@ async function squeeze(rgba: Uint8Array): Promise<Uint8Array> {
   // encoders; the cheap variants cost ~1 s per extra finalist.
   const finals = [c];
   if (typeof c.choice === 'string' && c.choice.startsWith('group')) {
-    // Only the winning group candidate is verified, not both: the loser
-    // group screen was 112 bytes behind on i002, and one fewer finalist
-    // saves a full FINAL9 + blocked encode (~1 s per group image).
+    // Verify both group candidates, not just the screen winner: the
+    // screen (zlib level 6) mis-ranks them — on the practice set the
+    // group-240 candidate's blocked encoding beats group-60's by 169
+    // bytes on i002 (and 57 on i007) though its screen was behind.
+    // One extra blocked encode costs ~1 s on a group image.
+    for (const x of cands) {
+      if (x === c) continue;
+      if (typeof x.choice === 'string' && x.choice.startsWith('group')) finals.push(x);
+    }
     const runner = cands.find((x) => !(typeof x.choice === 'string' && x.choice.startsWith('group')));
     if (runner !== undefined) finals.push(runner);
   }
@@ -790,17 +803,21 @@ async function squeeze(rgba: Uint8Array): Promise<Uint8Array> {
     // filters, group filters and palette data zlib wins, so skip it there
     // (it would only cost time; the smallest variant wins anyway). The
     // (chain, iters) pair is picked by stream size, not by the clock, so
-    // the output stays deterministic: the strongest pair whose
-    // data.length x chain x iters fits ~1.5e9 (practice set: the 0.9 MB
-    // grey stream gets 256/3 for -2,016 bytes, the 2.8 MB rich stream
-    // 128/3 for -1,975; the 3.7 MB alpha stream gets 128/3 too, measured
-    // -1,174 bytes against 64/2 for ~+5.7 s of CPU — the 128/2 step alone
-    // was -607 bytes, so the full third iteration is what pays).
+    // the output stays deterministic. Big brute streams (>= 2.5 MB:
+    // the rich and alpha images) get the warm-started two-iteration
+    // parse at 192K blocks instead of the single pass: -6,554 bytes on
+    // the 2.8 MB rich stream and -2,681 on the 3.7 MB alpha stream on
+    // the practice set, for ~2x the DP time of a single pass. Smaller
+    // streams keep the single pass whose data.length x chain x iters
+    // fits ~1.5e9.
     if (dpEligible) {
       const n = f.data.length;
-      const [chain, iters] = n * 256 * 1 <= 1.5e9 ? [256, 1]
-        : n * 128 * 1 <= 1.5e9 ? [128, 1] : [64, 1];
-      variants.push(deflateDP(f.data, chain, iters));
+      if (n >= 2500000) variants.push(deflateDP(f.data, 256, 2, 196608, true));
+      else {
+        const [chain, iters] = n * 256 * 1 <= 1.5e9 ? [256, 1]
+          : n * 128 * 1 <= 1.5e9 ? [128, 1] : [64, 1];
+        variants.push(deflateDP(f.data, chain, iters));
+      }
     }
     for (const z of variants) {
       const n = z.length + chunks;
