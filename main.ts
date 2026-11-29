@@ -275,9 +275,10 @@ function filtered(samples: Uint8Array, w: number, h: number, bpp: number, choice
           if (seen[p] !== stamp) { seen[p] = stamp; cost++; }
         }
       } else {
+        const lvl = samples.length >= 2500000 ? 6 : 4;
         cost = deflateSync(trial[t], before.length === 0
-          ? { level: 4, memLevel: 9 }
-          : { level: 4, memLevel: 9, dictionary: before }).length;
+          ? { level: lvl, memLevel: 9 }
+          : { level: lvl, memLevel: 9, dictionary: before }).length;
       }
       if (cost < best) { best = cost; type = t; }
     }
@@ -750,6 +751,10 @@ async function squeeze(rgba: Uint8Array): Promise<Uint8Array> {
   // encoding is 112 bytes worse), so verify all of them with the real
   // encoders; the cheap variants cost ~1 s per extra finalist.
   const finals = [c];
+  if (typeof c.choice === 'number' && c.form.ct !== 3) {
+    const b = cands.find((x) => x.choice === 'brute' && x.form === c.form && x.bytes <= c.bytes * 1.01);
+    if (b !== undefined) finals.push(b);
+  }
   if (typeof c.choice === 'string' && c.choice.startsWith('group')) {
     // Verify both group candidates, not just the screen winner: the
     // screen (zlib level 6) mis-ranks them — on the practice set the
@@ -813,6 +818,7 @@ async function squeeze(rgba: Uint8Array): Promise<Uint8Array> {
     if (dpEligible) {
       const n = f.data.length;
       if (n >= 2500000) variants.push(deflateDP(f.data, 256, 2, 196608, true));
+      else if (n < 1500000) variants.push(deflateDP(f.data, 256, 3, 262144, true));
       else {
         const [chain, iters] = n * 256 * 1 <= 1.5e9 ? [256, 1]
           : n * 128 * 1 <= 1.5e9 ? [128, 1] : [64, 1];
